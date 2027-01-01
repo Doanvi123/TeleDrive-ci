@@ -5,10 +5,10 @@ import com.drdisagree.teledrive.data.remote.telegram.RemoteFileManifest
 object FileParts {
 
     /**
-     * Small enough that an interrupted upload loses little and a seek fetches only the part it
-     * lands in, while keeping the message-rate ceiling above realistic mobile upload speed.
+     * Small enough that an interrupted upload loses little, a seek fetches only the part it lands
+     * in, and files split into enough parts to use parallel upload streams on typical connections.
      */
-    const val DEFAULT_PART_SIZE: Long = 256L * 1024 * 1024
+    const val DEFAULT_PART_SIZE: Long = 64L * 1024 * 1024
 
     /** Part size of files split before [DEFAULT_PART_SIZE] existed; kept for compatibility. */
     const val LEGACY_PART_SIZE: Long = 512L * 1024 * 1024
@@ -64,7 +64,7 @@ object FileParts {
      * - a file that already has parts always stays split with its stored (or legacy) size;
      * - an existing single document keeps the old limit-only rule with the legacy size, so it is
      *   not re-split into many messages;
-     * - a new upload splits above 256 MB (or the Telegram limit when smaller) so a split upload
+     * - a new upload splits above 64 MB (or the Telegram limit when smaller) so a split upload
      *   always has at least two parts.
      *
      * [uploadSize] is the sealed size sent to Telegram (equal to [plainSize] when unencrypted) and

@@ -48,7 +48,7 @@ class SplitFileSyncTest {
         }
 
     @Test
-    fun `a 256 MB split stores its chunk size from part 0 and keeps it on rename`() = runBlocking {
+    fun `a default-sized split stores its chunk size from part 0 and keeps it on rename`() = runBlocking {
         telegram.documents = splitFile(partSize = FileParts.DEFAULT_PART_SIZE, damagedFirstPart = false)
 
         sync.fullResync()

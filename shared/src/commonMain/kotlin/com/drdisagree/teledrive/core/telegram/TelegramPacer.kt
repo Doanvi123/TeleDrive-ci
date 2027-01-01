@@ -38,6 +38,14 @@ class TelegramPacer {
         }
     }
 
+    /**
+     * Uploads report rate limits as a failed message instead of throwing from a request, so the
+     * client feeds those waits back here to hold every other account request too.
+     */
+    suspend fun noteRateLimit(retryAfterSeconds: Int?) {
+        recordFloodWait(retryAfterSeconds ?: FALLBACK_SECONDS)
+    }
+
     private suspend fun awaitClearance() {
         while (true) {
             val remaining = floodUntil - System.currentTimeMillis()
@@ -66,11 +74,13 @@ class TelegramPacer {
         return ((1.0 - tokens) / TOKENS_PER_MS).toLong().coerceAtLeast(MIN_WAIT_MS)
     }
 
-    private fun recordFloodWait(seconds: Int) {
+    private suspend fun recordFloodWait(seconds: Int) {
         val until = System.currentTimeMillis() + (seconds + 1) * 1000L
-        if (until > floodUntil) {
-            floodUntil = until
-            SafeLog.w(TAG, "Flood wait for ${seconds}s, holding every request")
+        mutex.withLock {
+            if (until > floodUntil) {
+                floodUntil = until
+                SafeLog.w(TAG, "Flood wait for ${seconds}s, holding every request")
+            }
         }
     }
 

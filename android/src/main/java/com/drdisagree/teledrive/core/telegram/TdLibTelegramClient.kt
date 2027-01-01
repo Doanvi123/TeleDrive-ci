@@ -1071,9 +1071,12 @@ class TdLibTelegramClient(
                     is TdApi.UpdateMessageSendFailed -> {
                         if (update.oldMessageId == pendingId) {
                             finished = true
-                            close(
-                                TelegramException.from(update.error.code, update.error.message)
+                            val error = TelegramException.from(
+                                update.error.code,
+                                update.error.message
                             )
+                            if (error.isRateLimit) pacer.noteRateLimit(error.retryAfterSeconds)
+                            close(error)
                         }
                     }
                 }
@@ -1461,21 +1464,15 @@ class TdLibTelegramClient(
      * A flood wait applies to the whole account, so every message-creating call waits behind one
      * pacer.
      */
-    private suspend fun <T> paced(block: suspend () -> T): T =
-        pacer.paced { withRateLimitRetry(block) }
-
-    private suspend fun <T> withRateLimitRetry(block: suspend () -> T): T {
+    private suspend fun <T> paced(block: suspend () -> T): T {
         var attempt = 0
 
         while (true) {
             try {
-                return block()
+                return pacer.paced(block)
             } catch (e: TelegramException) {
+                // The pacer records every flood wait, so the next paced call waits it out.
                 if (!e.isRateLimit || attempt++ >= RATE_LIMIT_RETRIES) throw e
-                delay(
-                    (((e.retryAfterSeconds
-                        ?: RATE_LIMIT_FALLBACK_SECONDS) + 1) * 1000L).milliseconds
-                )
             }
         }
     }
@@ -1612,7 +1609,6 @@ class TdLibTelegramClient(
         private const val THUMBNAIL_EDGE = 320
         private const val DELETE_BATCH = 100
         private const val RATE_LIMIT_RETRIES = 5
-        private const val RATE_LIMIT_FALLBACK_SECONDS = 5
         private const val STREAM_PRIORITY = 32
         private val MARKER_SEPARATOR = System.lineSeparator()
         private const val DISCOVERY_ATTEMPTS = 8

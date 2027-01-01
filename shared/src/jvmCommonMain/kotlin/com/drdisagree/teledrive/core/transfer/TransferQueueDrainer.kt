@@ -40,7 +40,7 @@ class TransferQueueDrainer(
 ) {
 
     private val claimLock = Mutex()
-    private val executing = mutableMapOf<String, TransferType>()
+    private val executing = mutableSetOf<String>()
 
     suspend fun drain(
         isStopped: () -> Boolean,
@@ -151,26 +151,19 @@ class TransferQueueDrainer(
 
     private suspend fun nextClaimable(
         includeBackups: Boolean,
-        skip: Set<String> = emptySet(),
-        includeUploads: Boolean = true
+        skip: Set<String> = emptySet()
     ): TransferEntity? {
-        val types = TransferType.entries.filter { type ->
-            (includeBackups || type != TransferType.BACKUP) &&
-                    (includeUploads || type.isIncoming)
-        }
-        if (types.isEmpty()) return null
+        val types = TransferType.entries.filter { includeBackups || it != TransferType.BACKUP }
         return transferDao.nextQueuedOf(types, skip.size + 1).firstOrNull { it.id !in skip }
     }
 
     private suspend fun claimNextQueued(includeBackups: Boolean): String? = claimLock.withLock {
-        val uploading = executing.values.any { !it.isIncoming }
         var next: TransferEntity
         do {
-            next = nextClaimable(includeBackups, executing.keys, includeUploads = !uploading)
-                ?: return@withLock null
+            next = nextClaimable(includeBackups, executing) ?: return@withLock null
         } while (transferDao.claimQueued(next.id, System.currentTimeMillis()) == 0)
 
-        executing[next.id] = next.type
+        executing.add(next.id)
         next.id
     }
 
@@ -182,6 +175,7 @@ class TransferQueueDrainer(
         onTerminalFailure: suspend (TransferEntity) -> Unit
     ) {
         var attempt = 0
+        var rateLimitAttempts = 0
         while (true) {
             val current = transferDao.byId(transferId) ?: return
             if (current.state != TransferState.RUNNING) return
@@ -213,34 +207,49 @@ class TransferQueueDrainer(
                 }
 
                 is TransferOutcome.Failed -> {
-                    attempt++
-                    if (attempt > maxRetries) {
-                        withContext(NonCancellable) {
-                            transferDao.setFailed(
-                                transferId,
-                                TransferState.FAILED,
-                                outcome.message,
-                                System.currentTimeMillis()
+                    if (outcome.rateLimited) {
+                        if (rateLimitAttempts++ < MAX_RATE_LIMIT_RETRIES) {
+                            val waitSeconds = (outcome.retryAfterSeconds
+                                ?: RATE_LIMIT_FALLBACK_SECONDS).coerceAtLeast(1)
+                            SafeLog.w(
+                                TAG,
+                                "Transfer $transferId rate limited; waiting ${waitSeconds}s"
                             )
-
-                            current.fileId?.let { fileId ->
-                                fileDao.setBackupStateIfLocalOnly(fileId, BackupState.FAILED)
-                            }
-
-                            if (outcome.damaged) {
-                                damagedUploadNotifier.report(current.displayName)
-                            } else {
-                                onTerminalFailure(current)
-                            }
+                            delay((waitSeconds * 1000L).milliseconds)
+                            continue
                         }
-
-                        refreshSession(current.backupSessionId)
-                        return
+                    } else {
+                        attempt++
+                        if (attempt <= maxRetries) {
+                            val backoffSeconds = outcome.retryAfterSeconds
+                                ?: (BASE_BACKOFF_SECONDS shl (attempt - 1))
+                                    .coerceAtMost(MAX_BACKOFF_SECONDS)
+                            delay((backoffSeconds * 1000L).milliseconds)
+                            continue
+                        }
                     }
 
-                    val backoffSeconds = outcome.retryAfterSeconds
-                        ?: (BASE_BACKOFF_SECONDS shl (attempt - 1)).coerceAtMost(MAX_BACKOFF_SECONDS)
-                    delay((backoffSeconds * 1000L).milliseconds)
+                    withContext(NonCancellable) {
+                        transferDao.setFailed(
+                            transferId,
+                            TransferState.FAILED,
+                            outcome.message,
+                            System.currentTimeMillis()
+                        )
+
+                        current.fileId?.let { fileId ->
+                            fileDao.setBackupStateIfLocalOnly(fileId, BackupState.FAILED)
+                        }
+
+                        if (outcome.damaged) {
+                            damagedUploadNotifier.report(current.displayName)
+                        } else {
+                            onTerminalFailure(current)
+                        }
+                    }
+
+                    refreshSession(current.backupSessionId)
+                    return
                 }
             }
         }
@@ -263,5 +272,7 @@ class TransferQueueDrainer(
         const val IDLE_POLL_MS = 1_000L
         const val BASE_BACKOFF_SECONDS = 2
         const val MAX_BACKOFF_SECONDS = 300
+        const val RATE_LIMIT_FALLBACK_SECONDS = 5
+        const val MAX_RATE_LIMIT_RETRIES = 20
     }
 }

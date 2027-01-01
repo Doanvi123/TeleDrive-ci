@@ -366,7 +366,7 @@ class TransferExecutor(
             if (e.paused) TransferOutcome.Paused else TransferOutcome.Canceled
         } catch (e: TelegramException) {
             fileDao.setBackupStateIfLocalOnly(entity.id, BackupState.FAILED)
-            TransferOutcome.Failed(e.message, e.retryAfterSeconds)
+            TransferOutcome.Failed(e.message, e.retryAfterSeconds, rateLimited = e.isRateLimit)
         } finally {
             stagingFile?.delete()
         }
@@ -401,7 +401,7 @@ class TransferExecutor(
 
     /**
      * A file already split stays split with its own part size; an existing single document keeps
-     * the old limit-only rule; a new upload splits above 256 MB (or the Telegram limit).
+     * the old limit-only rule; a new upload splits above 64 MB (or the Telegram limit).
      */
     private suspend fun uploadPlan(
         entity: FileEntity,
@@ -554,7 +554,7 @@ class TransferExecutor(
             if (e.paused) TransferOutcome.Paused else TransferOutcome.Canceled
         } catch (e: TelegramException) {
             fileDao.setBackupStateIfLocalOnly(entity.id, BackupState.FAILED)
-            TransferOutcome.Failed(e.message, e.retryAfterSeconds)
+            TransferOutcome.Failed(e.message, e.retryAfterSeconds, rateLimited = e.isRateLimit)
         }
     }
 
@@ -607,7 +607,7 @@ class TransferExecutor(
         } catch (e: TransferControlException) {
             if (e.paused) TransferOutcome.Paused else TransferOutcome.Canceled
         } catch (e: TelegramException) {
-            TransferOutcome.Failed(e.message, e.retryAfterSeconds)
+            TransferOutcome.Failed(e.message, e.retryAfterSeconds, rateLimited = e.isRateLimit)
         }
     }
 
@@ -678,7 +678,7 @@ class TransferExecutor(
             }
             if (e.paused) TransferOutcome.Paused else TransferOutcome.Canceled
         } catch (e: TelegramException) {
-            TransferOutcome.Failed(e.message, e.retryAfterSeconds)
+            TransferOutcome.Failed(e.message, e.retryAfterSeconds, rateLimited = e.isRateLimit)
         }
     }
 

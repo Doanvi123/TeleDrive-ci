@@ -64,13 +64,13 @@ class FilePartsTest {
     @Test
     fun `legacy alias keeps the old part size`() {
         assertEquals(512L * 1024 * 1024, FileParts.LEGACY_PART_SIZE)
-        assertEquals(256L * 1024 * 1024, FileParts.DEFAULT_PART_SIZE)
+        assertEquals(64L * 1024 * 1024, FileParts.DEFAULT_PART_SIZE)
         @Suppress("DEPRECATION")
         assertEquals(FileParts.LEGACY_PART_SIZE, FileParts.PART_SIZE)
     }
 
     @Test
-    fun `new uploads split only above 256 MB`() {
+    fun `new uploads split only above 64 MB`() {
         val limit = 2L * 1024 * 1024 * 1024
 
         val small = FileParts.planUpload(
@@ -100,14 +100,14 @@ class FilePartsTest {
 
     @Test
     fun `new uploads use the smaller telegram limit as part size`() {
-        val limit = 100L * 1024 * 1024
+        val limit = 40L * 1024 * 1024
         val size = 250L * 1024 * 1024
 
         val plan = FileParts.planUpload(null, false, null, size, limit)
 
         assertTrue(plan.split)
         assertEquals(limit, plan.partSize)
-        assertEquals(3, plan.partCount)
+        assertEquals(7, plan.partCount)
     }
 
     @Test
@@ -126,7 +126,7 @@ class FilePartsTest {
 
         assertTrue(plan.split)
         assertEquals(FileParts.DEFAULT_PART_SIZE, plan.partSize)
-        assertEquals(8, plan.partCount)
+        assertEquals(32, plan.partCount)
     }
 
     @Test

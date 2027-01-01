@@ -8,6 +8,7 @@ sealed interface TransferOutcome {
     data class Failed(
         val message: String,
         val retryAfterSeconds: Int? = null,
-        val damaged: Boolean = false
+        val damaged: Boolean = false,
+        val rateLimited: Boolean = false
     ) : TransferOutcome
 }

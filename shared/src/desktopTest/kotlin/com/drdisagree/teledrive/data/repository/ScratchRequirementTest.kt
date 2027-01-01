@@ -10,7 +10,7 @@ import org.junit.Test
 class ScratchRequirementTest {
 
     @Test
-    fun `new encrypted upload reserves one 256 MB chunk`() {
+    fun `new encrypted upload reserves one default-sized chunk`() {
         val entity = entity(size = 300L * 1024 * 1024, partCount = 0)
 
         assertEquals(FileParts.DEFAULT_PART_SIZE, TransferRepositoryImpl.uploadScratchBytes(entity))

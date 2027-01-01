@@ -9,6 +9,7 @@ import com.drdisagree.teledrive.core.files.HashAccumulator
 import com.drdisagree.teledrive.core.media.ThumbnailStore
 import com.drdisagree.teledrive.core.publish.PublishScheduler
 import com.drdisagree.teledrive.core.telegram.TelegramClient
+import com.drdisagree.teledrive.core.telegram.TelegramException
 import com.drdisagree.teledrive.core.telegram.TelegramUploadEvent
 import com.drdisagree.teledrive.data.local.dao.FilePartDao
 import com.drdisagree.teledrive.data.local.dao.PendingDeleteDao
@@ -24,8 +25,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
@@ -33,6 +36,9 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Overlaps preparing the next part while the current part uploads when scratch space allows,
@@ -49,7 +55,9 @@ class PartUploader(
     private val thumbnailStore: ThumbnailStore,
     private val dispatchers: DispatcherProvider,
     private val pendingDeleteDao: PendingDeleteDao,
-    private val publishScheduler: PublishScheduler
+    private val publishScheduler: PublishScheduler,
+    private val partStallTimeout: Duration = 180.seconds,
+    private val partRetryDelay: Duration = 1.seconds
 ) {
 
     fun upload(
@@ -60,7 +68,8 @@ class PartUploader(
         encrypt: Boolean,
         thumbnailPath: String? = null,
         partSize: Long = FileParts.LEGACY_PART_SIZE,
-        partConcurrency: Int = 1
+        partConcurrency: Int = 1,
+        stalledMessage: String = PART_STALLED_MESSAGE
     ): Flow<PartUploadEvent> = channelFlow {
         val totalSize = source.length()
         val partCount = FileParts.countFor(totalSize, partSize)
@@ -167,43 +176,22 @@ class PartUploader(
                                 FileParts.nameFor(entity.name, index)
                             }
 
-                            var stored: FilePartEntity? = null
                             val alreadySent = uploadedBefore
-                            telegramClient.uploadDocument(
+                            val part = uploadPartWithRetry(
+                                entity = entity,
+                                index = index,
                                 chatId = chatId,
-                                localPath = scratch.absolutePath,
-                                fileName = partName,
+                                scratch = scratch,
+                                partName = partName,
                                 mimeType = if (encrypt) OCTET_STREAM else entity.mimeType,
                                 caption = manifestCodec.encode(partManifest, encrypt, chatId),
-                                thumbnailPath = if (index == 0) thumbnailPath else null
-                            ).collect { event ->
-                                when (event) {
-                                    is TelegramUploadEvent.Started -> Unit
-                                    is TelegramUploadEvent.Progress -> {
-                                        val within = event.transferredBytes
-                                            .coerceAtMost(plainSize)
-                                        send(PartUploadEvent.Progress(alreadySent + within))
-                                    }
-
-                                    is TelegramUploadEvent.Completed -> {
-                                        val document = event.document
-                                        stored = FilePartEntity(
-                                            fileId = entity.id,
-                                            partIndex = index,
-                                            chatId = document.chatId,
-                                            messageId = document.messageId,
-                                            remoteFileId = document.remoteFileId,
-                                            remoteUniqueId = document.uniqueFileId,
-                                            plainOffset = plainOffset,
-                                            plainSize = plainSize,
-                                            storedSize = scratch.length(),
-                                            uploadedAt = System.currentTimeMillis()
-                                        )
-                                    }
-                                }
+                                thumbnailPath = if (index == 0) thumbnailPath else null,
+                                plainOffset = plainOffset,
+                                plainSize = plainSize,
+                                stalledMessage = stalledMessage
+                            ) { within ->
+                                send(PartUploadEvent.Progress(alreadySent + within))
                             }
-
-                            val part = stored ?: error("Part ${index + 1} did not finish")
                             filePartDao.upsert(part)
                             done[index] = part
                             uploadedBefore += plainSize
@@ -254,7 +242,8 @@ class PartUploader(
                 encryptionKey = encryptionKey,
                 done = done,
                 uploadedBefore = uploadedBefore,
-                workers = parallelWorkers
+                workers = parallelWorkers,
+                stalledMessage = stalledMessage
             )
         }
     }
@@ -277,7 +266,8 @@ class PartUploader(
         encryptionKey: ByteArray?,
         done: MutableMap<Int, FilePartEntity>,
         uploadedBefore: Long,
-        workers: Int
+        workers: Int,
+        stalledMessage: String
     ) {
         val hasher = if (done.isEmpty()) HashAccumulator() else null
         val nextPosition = AtomicInteger(0)
@@ -318,46 +308,28 @@ class PartUploader(
                     FileParts.nameFor(entity.name, index)
                 }
 
-                var stored: FilePartEntity? = null
-                telegramClient.uploadDocument(
+                val part = uploadPartWithRetry(
+                    entity = entity,
+                    index = index,
                     chatId = chatId,
-                    localPath = scratch.absolutePath,
-                    fileName = partName,
+                    scratch = scratch,
+                    partName = partName,
                     mimeType = if (encrypt) OCTET_STREAM else entity.mimeType,
                     caption = manifestCodec.encode(partManifest, encrypt, chatId),
-                    thumbnailPath = if (index == 0) thumbnailPath else null
-                ).collect { event ->
-                    when (event) {
-                        is TelegramUploadEvent.Started -> Unit
-                        is TelegramUploadEvent.Progress -> progressMutex.withLock {
-                            activeProgress[index] =
-                                event.transferredBytes.coerceAtMost(plainSize)
-                            send(
-                                PartUploadEvent.Progress(
-                                    completedBytes + activeProgress.values.sum()
-                                )
+                    thumbnailPath = if (index == 0) thumbnailPath else null,
+                    plainOffset = plainOffset,
+                    plainSize = plainSize,
+                    stalledMessage = stalledMessage
+                ) { transferred ->
+                    progressMutex.withLock {
+                        activeProgress[index] = transferred
+                        send(
+                            PartUploadEvent.Progress(
+                                completedBytes + activeProgress.values.sum()
                             )
-                        }
-
-                        is TelegramUploadEvent.Completed -> {
-                            val document = event.document
-                            stored = FilePartEntity(
-                                fileId = entity.id,
-                                partIndex = index,
-                                chatId = document.chatId,
-                                messageId = document.messageId,
-                                remoteFileId = document.remoteFileId,
-                                remoteUniqueId = document.uniqueFileId,
-                                plainOffset = plainOffset,
-                                plainSize = plainSize,
-                                storedSize = scratch.length(),
-                                uploadedAt = System.currentTimeMillis()
-                            )
-                        }
+                        )
                     }
                 }
-
-                val part = stored ?: error("Part ${index + 1} did not finish")
                 filePartDao.upsert(part)
                 progressMutex.withLock {
                     activeProgress.remove(index)
@@ -423,6 +395,112 @@ class PartUploader(
             }
         }
         hasher.result()
+    }
+
+    /**
+     * A dead connection can stop emitting progress without closing the flow. Parts get their own
+     * watchdog so one stalled part is retried instead of holding a worker forever.
+     */
+    private suspend fun uploadPartWithRetry(
+        entity: FileEntity,
+        index: Int,
+        chatId: Long,
+        scratch: File,
+        partName: String,
+        mimeType: String,
+        caption: String,
+        thumbnailPath: String?,
+        plainOffset: Long,
+        plainSize: Long,
+        stalledMessage: String,
+        onProgress: suspend (Long) -> Unit
+    ): FilePartEntity {
+        var attempt = 0
+        while (true) {
+            try {
+                var stored: FilePartEntity? = null
+                telegramClient.uploadDocument(
+                    chatId = chatId,
+                    localPath = scratch.absolutePath,
+                    fileName = partName,
+                    mimeType = mimeType,
+                    caption = caption,
+                    thumbnailPath = thumbnailPath
+                ).withIdleTimeout(stalledMessage).collect { event ->
+                    when (event) {
+                        is TelegramUploadEvent.Started -> Unit
+                        is TelegramUploadEvent.Progress -> onProgress(
+                            event.transferredBytes.coerceAtMost(plainSize)
+                        )
+
+                        is TelegramUploadEvent.Completed -> {
+                            val document = event.document
+                            stored = FilePartEntity(
+                                fileId = entity.id,
+                                partIndex = index,
+                                chatId = document.chatId,
+                                messageId = document.messageId,
+                                remoteFileId = document.remoteFileId,
+                                remoteUniqueId = document.uniqueFileId,
+                                plainOffset = plainOffset,
+                                plainSize = plainSize,
+                                storedSize = scratch.length(),
+                                uploadedAt = System.currentTimeMillis()
+                            )
+                        }
+                    }
+                }
+
+                return stored ?: error("Part ${index + 1} did not finish")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: TelegramException) {
+                val retryable = e.isRateLimit || e.code == PART_STALL_CODE
+                if (!retryable || attempt + 1 >= MAX_PART_ATTEMPTS) throw e
+
+                attempt++
+                val wait = if (e.isRateLimit) {
+                    (e.retryAfterSeconds ?: RATE_LIMIT_FALLBACK_SECONDS)
+                        .coerceAtLeast(1)
+                        .seconds
+                } else {
+                    partRetryDelay * (1 shl (attempt - 1))
+                }
+                SafeLog.w(
+                    TAG,
+                    "Part ${index + 1} of ${entity.id} failed (${e.code}); " +
+                            "retrying $attempt/${MAX_PART_ATTEMPTS - 1} in ${wait.inWholeMilliseconds}ms"
+                )
+                delay(wait)
+            }
+        }
+    }
+
+    private fun <T> Flow<T>.withIdleTimeout(message: String): Flow<T> = channelFlow {
+        val relay = Channel<T>(Channel.BUFFERED)
+        val relayJob = launch {
+            try {
+                collect { relay.send(it) }
+                relay.close()
+            } catch (e: Throwable) {
+                relay.close(e)
+            }
+        }
+
+        try {
+            while (true) {
+                val received = withTimeoutOrNull(partStallTimeout.inWholeMilliseconds) {
+                    relay.receiveCatching()
+                } ?: throw TelegramException(PART_STALL_CODE, message)
+
+                received.exceptionOrNull()?.let { throw it }
+                if (received.isClosed) break
+                send(received.getOrThrow())
+            }
+        } finally {
+            relayJob.cancel()
+            relay.cancel()
+        }
     }
 
     suspend fun discardParts(fileId: String) {
@@ -518,5 +596,9 @@ class PartUploader(
         private const val SCRATCH_DIR = "parts"
         private const val OCTET_STREAM = "application/octet-stream"
         private const val PREFETCH_SPACE_MARGIN_BYTES = 256L * 1024 * 1024
+        private const val MAX_PART_ATTEMPTS = 3
+        private const val PART_STALL_CODE = 408
+        private const val RATE_LIMIT_FALLBACK_SECONDS = 5
+        private const val PART_STALLED_MESSAGE = "Upload stalled"
     }
 }

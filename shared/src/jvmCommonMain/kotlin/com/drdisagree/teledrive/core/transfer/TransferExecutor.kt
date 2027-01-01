@@ -451,7 +451,8 @@ class TransferExecutor(
                 partSize,
                 partConcurrency = settingsRepository.preferences.first()
                     .partUploadConcurrency
-                    .coerceIn(1, PartUploader.MAX_PART_CONCURRENCY)
+                    .coerceIn(1, PartUploader.MAX_PART_CONCURRENCY),
+                stalledMessage = messages.uploadStalled
             )
                 .collect { event ->
                     currentCoroutineContext().ensureActive()

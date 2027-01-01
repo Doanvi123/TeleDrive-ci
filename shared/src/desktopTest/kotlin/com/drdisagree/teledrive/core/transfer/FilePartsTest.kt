@@ -11,7 +11,8 @@ class FilePartsTest {
     @Test
     fun `count and offsets use the requested part size`() {
         val part = FileParts.DEFAULT_PART_SIZE
-        val size = part * 2 + 88L * 1024 * 1024
+        val remainder = part / 2
+        val size = part * 2 + remainder
 
         assertEquals(1, FileParts.countFor(0, part))
         assertEquals(1, FileParts.countFor(part, part))
@@ -24,7 +25,7 @@ class FilePartsTest {
 
         assertEquals(part, FileParts.sizeOf(0, size, part))
         assertEquals(part, FileParts.sizeOf(1, size, part))
-        assertEquals(88L * 1024 * 1024, FileParts.sizeOf(2, size, part))
+        assertEquals(remainder, FileParts.sizeOf(2, size, part))
         assertEquals(0L, FileParts.sizeOf(3, size, part))
     }
 
@@ -77,7 +78,7 @@ class FilePartsTest {
             existingPartCount = null,
             hasRemoteCopy = false,
             storedPartSize = null,
-            uploadSize = 100L * 1024 * 1024,
+            uploadSize = 32L * 1024 * 1024,
             limitBytes = limit
         )
         assertFalse(small.split)
